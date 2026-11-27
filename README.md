@@ -631,39 +631,156 @@ Mega-Boss / Warlord (если орда огромная)
 
 ---
 
-## API и Docker (контрольная точка)
+## API и Docker (.NET 10)
 
-Простое API на ASP.NET Core (.NET 10), связанное с темой проекта: библиотека по Warhammer 40,000.
+### Запуск
 
-| Endpoint | Описание |
-|---|---|
-| `GET /health` | проверка работоспособности |
-| `GET /factions` | список фракций вселенной |
-| `GET /factions/{id}` | фракция по id (404, если нет) |
+Требуются Docker Engine / Docker Desktop с Linux-контейнерами и Docker Compose v2.
+.NET SDK 10 нужен только для локальной сборки исходников.
+Из корня репозитория:
 
-### Запуск без Docker
-```bash
-cd src/BookLibrary.Api
-dotnet run --urls http://localhost:5080
-curl http://localhost:5080/health
+```powershell
+docker compose config --quiet
+docker compose up --build -d --wait
+docker compose ps
+powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke.ps1
+# Дополнительно: кратковременно остановить Factions для доказательства HTTP-цепочки,
+# затем перезапустить контейнеры для проверки сохранности данных:
+powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke.ps1 -CheckDependencies -CheckRestart
+docker compose logs --tail=100 factions books loans gateway
+docker compose down
 ```
 
-### Dockerfile
-- `FROM sdk AS build` / `FROM aspnet AS runtime` — многоэтапная сборка, в итоговом образе нет SDK.
-- `COPY csproj` + `RUN dotnet restore` отдельно — кэш слоя с зависимостями.
-- `RUN dotnet publish` — сборка Release.
-- `ENV ASPNETCORE_URLS=http://+:8080` — слушаем на всех интерфейсах, иначе `-p` не сработает.
-- `EXPOSE 8080` — документирует порт; `ENTRYPOINT` — команда запуска.
+`down` сохраняет данные. **`docker compose down -v` удаляет БД**.
+`db/init.sql` создаёт таблицы и десять прежних стартовых фракций только при первом
+запуске с пустым volume. Изменение init.sql не мигрирует уже существующую БД.
+Пароль по умолчанию предназначен только для локального стенда; задайте
+`DB_PASSWORD` перед запуском Compose. БД и Redis не публикуют порты хоста.
+Корневой Dockerfile собирает только gateway; весь проект запускается через Compose.
 
-### Сборка, запуск, проверка
+### Сервисы и архитектура
+
+Схемы: [исходник draw.io](docs/architecture.drawio),
+[Context](docs/architecture-context.png), [Container](docs/architecture-container.png),
+[Component](docs/architecture-component.png).
+Схемы показывают роли и HTTP-клиентов, а не реализованный frontend или авторизацию:
+UI, аутентификации и разграничения прав нет. Внешний монитор предполагается, но не
+развёрнут. YARP маршрутизирует к одному экземпляру каждого API, не балансирует реплики.
+Указанный на схеме порт gateway 8080 опубликован только на `127.0.0.1`;
+`GATEWAY_PORT` меняет порт хоста (по умолчанию 8080), не порт контейнера.
+Если 8080 занят, перед Compose задайте `$env:GATEWAY_PORT='18080'`, а smoke запускайте
+с `-BaseUrl http://127.0.0.1:18080`. Детали временного обхода Redis при отказе
+описаны ниже.
+
+| Сервис | Назначение | Адрес на хосте |
+|---|---|---|
+| Gateway | отдельный YARP reverse proxy, сохраняет пути, статусы и заголовки | `http://localhost:8080` |
+| Factions.Api | CRUD фракций, прежний контракт `/factions` | `http://localhost:5081` (loopback) |
+| Books.Api | CRUD книг с `title`, `factionId` | `http://localhost:5082` (loopback) |
+| Loans.Api | выдача книги читателю, возврат, удаление | `http://localhost:5083` (loopback) |
+| db | единственный PostgreSQL 16, БД `app`, таблицы `factions`, `books`, `loans` | только сеть Compose |
+| redis | Redis 7, одноразовый кэш фракций | только сеть Compose |
+
+Это три разных бизнес-сервиса, не реплики одного API. У каждого отдельные
+Program.cs, csproj и Dockerfile. `Shared` содержит только инфраструктуру Npgsql,
+обработку ошибок и кэш. Все контейнеры находятся в сети `library`.
+PostgreSQL хранит данные в именованном volume `db_data` (Compose добавляет префикс проекта).
+Все SQL-запросы выполняются напрямую через Npgsql с параметрами, **не через Redis**.
+
+Создание выдачи: `POST /loans` → реальный HTTP `GET Books /books/{id}` → реальный
+HTTP `GET Factions /factions/{factionId}` → INSERT в `loans`. Создание/обновление книги
+также проверяет фракцию по HTTP. Неизвестные ссылки дают 400; недоступная HTTP-зависимость
+или БД — 503. FK в общей БД защищают от гонки между проверкой и записью;
+конфликты ссылочной целостности и повторная активная выдача дают 409.
+Книга может иметь только одну активную выдачу (частичный уникальный индекс).
+Возврат — `PUT /loans/{id}` с `returned: true`; после возврата возможна новая выдача.
+Удаление связанных фракций/книг запрещено, пока существуют дочерние записи.
+Общая БД — осознанное упрощение учебного стенда, распределённых транзакций нет.
+
+Factions реализует **cache-aside**: `GET` → Redis HIT либо MISS → SELECT PostgreSQL →
+JSON в Redis с TTL 60 секунд. Заголовок `X-Cache: HIT/MISS` позволяет проверить путь.
+POST инвалидирует список, PUT/DELETE — список и запись по id. Заполнение кэша и
+инвалидация сериализованы внутри единственного экземпляра Factions. При отказе Redis
+чтение продолжает работать через SQL. После RedisException Redis обходится на 20 секунд:
+ожидающие gate запросы не повторяют таймаут последовательно. Инвалидации мутаций
+накапливаются под тем же gate и удаляются из Redis до возобновления cache reads;
+при повторной ошибке bypass продлевается. Ожидание gate отменяется RequestAborted,
+но после начала SQL мутация и инвалидация не отменяются клиентским disconnect.
+Отложенные ключи хранятся в памяти: при аварийном завершении Factions до их удаления
+возможна устарелость до TTL. Масштабирование Factions и прямые внешние изменения SQL потребуют
+дополнительной координации кэша. Redis не является источником истины и не требует volume.
+
+`/health` есть у всех четырёх HTTP-сервисов. В бизнес-API проверяется подключение к БД,
+у gateway это локальная liveness-проверка (не агрегированная проверка зависимостей).
+Compose healthchecks используют curl, PostgreSQL — pg_isready, Redis — PING;
+`depends_on: service_healthy` задаёт порядок первоначального запуска, а не гарантирует
+вечную доступность зависимостей. Бизнес-сервисы пишут метод/путь/статус и ошибки в stdout,
+HttpClient логирует исходящие HTTP-запросы; YARP использует стандартные ASP.NET логи.
+
+### Контракт и curl
+
+Для всех трёх ресурсов поддерживаются GET списка, GET по id, POST, PUT по id и DELETE
+по id. POST возвращает 201 + Location, DELETE — 204, неизвестный id — 404.
+PUT factions/books обновляет поля целиком; PUT loans изменяет только `returned`.
+Поле `returned` обязательно: `{}` и `{"returned":null}` дают 400 без изменения выдачи.
+Повторная активация старой выдачи при наличии новой активной даёт 409.
+Пустые обязательные строки/некорректные ссылки — 400. Идентификаторы создаёт PostgreSQL.
+В Windows PowerShell используйте `curl.exe`; примеры ниже — синтаксис bash:
+
 ```bash
-docker build -t booklibrary-api:1.0 .
-docker run -d --name booklibrary-api -p 8081:8080 booklibrary-api:1.0   # хост 8081 -> контейнер 8080
-docker ps
-curl http://<host>:8081/health
-curl http://<host>:8081/factions/5
-docker logs booklibrary-api
+curl -i http://localhost:8080/health
+curl -i http://localhost:8080/factions
+curl -i http://localhost:8080/factions/5
+curl -i -X POST http://localhost:8080/factions -H 'Content-Type: application/json' -d '{"name":"Test faction","description":"Warhammer archive"}'
+curl -i -X PUT http://localhost:8080/factions/5 -H 'Content-Type: application/json' -d '{"name":"Орки","description":"WAAAGH!"}'
+curl -i -X POST http://localhost:8080/books -H 'Content-Type: application/json' -d '{"title":"Warhammer archive","factionId":5}'
+# Подставьте bookId из ответа POST /books:
+curl -i -X POST http://localhost:8080/loans -H 'Content-Type: application/json' -d '{"bookId":1,"reader":"Alex"}'
+curl -i http://localhost:8080/loans
+# Подставьте id созданной выдачи:
+curl -i -X PUT http://localhost:8080/loans/1 -H 'Content-Type: application/json' -d '{"returned":true}'
+curl -i -X DELETE http://localhost:8080/loans/1
 ```
-На стенде порт 8080 хоста был занят, поэтому использован `8081:8080`.
 
-Результаты проверки: [docker ps](evidence/docker-ps.txt), [curl](evidence/curl.txt), [docker logs](evidence/docker-logs.txt).
+Адреса и соединения конфигурируются окружением: `ConnectionStrings__Db`, `Redis`,
+`CacheTtlSeconds`, `Services__Factions`, `Services__Books`; у gateway —
+`Services__factions`, `Services__books`, `Services__loans`. Значения заданы в Compose.
+Для локального `dotnet run --project src/Books.Api` необходимо задать connection string,
+адрес Factions и `ASPNETCORE_URLS` (аналогично для остальных).
+
+### Сборка и проверки
+
+```powershell
+dotnet build src/Factions.Api/Factions.Api.csproj -c Release
+dotnet build src/Books.Api/Books.Api.csproj -c Release
+dotnet build src/Loans.Api/Loans.Api.csproj -c Release
+dotnet build src/Gateway/Gateway.csproj -c Release
+```
+
+`smoke.ps1` завершается с ошибкой при несовпадении результата. Проверяет health всех
+API и gateway, CRUD, валидацию, 404/409, Redis HIT/MISS и инвалидацию. Создаёт уникальные
+тестовые данные и удаляет только их. `-CheckDependencies` останавливает Factions,
+проверяет, что создание выдачи для существующей книги даёт 503, затем запускает сервис
+обратно: это негативная проверка всей HTTP-цепочки, а не просто успешного INSERT.
+Также `-CheckDependencies` приостанавливает Redis (реальный таймаут), проверяет восемь
+параллельных GET с общим deadline 8 секунд, мутацию фракции и ещё восемь GET параллельно
+с созданием книги (deadline 8 секунд). Redis восстанавливается в finally; после 21 секунды
+проверяются свежие item/list reads, включая HIT. Без дополнительных switches выполняются
+четыре раунда concurrent GET/PUT factions с последующими fresh reads, два параллельных
+POST loans (ровно 201/409), возврат и новая выдача, конфликт реактивации старой и `{}` → 400
+без изменения состояния. HTTP-запросы запускаются до ожидания ответов, не последовательно.
+`-CheckRestart` перезапускает БД, Redis и API и проверяет сохранённые поля всех трёх ресурсов.
+Опции предназначены для локального стенда: временно нарушают доступность.
+Скрипт сам не выполняет `compose up` и не удаляет volume.
+
+### Старые доказательства — не результаты текущей версии
+
+Файлы [docker ps](evidence/docker-ps.txt), [curl](evidence/curl.txt),
+[docker logs](evidence/docker-logs.txt) оставлены как **исторические** материалы прежнего
+одиночного API. Они не подтверждают работу текущей микросервисной версии.
+Результаты проверки текущей версии: [current-validation.txt](evidence/current-validation.txt).
+Выполнены Release-сборки, сборка и запуск Docker Compose, полный smoke с проверкой
+HTTP-зависимостей, отказа Redis, конкурентных запросов и сохранения данных после restart.
+Прогон выполнен на порту 18080, поскольку 8080 занят другим приложением.
+Ограничения проверки перечислены в файле результатов; перед защитой повторите команды
+на своём окружении.

@@ -1,0 +1,55 @@
+Current validation (command-observed results, not historical evidence)
+Observed timestamp: 2026-11-27T14:51:04.1930459+03:00 (Get-Date -Format o)
+Environment: Windows PowerShell 5.1, Docker Desktop Linux engine 29.7.2, Compose.
+Project: BookLibrary; existing database volume retained. No commits/push/PR.
+
+Commands and results:
+1. docker version: client/server 29.7.2, desktop-linux.
+2. docker compose config --quiet: passed (also rechecked with GATEWAY_PORT=18080).
+3. docker compose up --build --wait (default port): builds succeeded, startup FAILED:
+   127.0.0.1:8080 already bound. Get-NetTCPConnection identified PID 33296;
+   Get-Process identified llama-server. That process was not stopped.
+4. $env:GATEWAY_PORT='18080'; docker compose up --build --wait:
+   PASSED; all six containers healthy. Final rebuild after timeout-handler fix passed.
+5. powershell -NoProfile -ExecutionPolicy Bypass -File .\smoke.ps1
+   -BaseUrl http://127.0.0.1:18080 -CheckDependencies -CheckRestart:
+   Final run PASSED, printed SMOKE PASSED.
+   - Health of gateway and three APIs; CRUD, validation, 404, FK conflicts, cache HIT/MISS.
+   - Four parallel GET/PUT factions batches: all 200; 57/100/175/58 ms.
+     Subsequent item/list reads matched the completed PUT, both MISS and HIT paths.
+   - Factions stopped: POST loans for existing book returned 503; Factions restored.
+   - Redis paused (retaining warm cached values): eight parallel GET returned 200,
+     total 1761 ms under 8-second batch deadline.
+   - Mutation while Redis bypassed returned 200; eight parallel GET plus POST books
+     returned eight 200 and one 201, total 65 ms under 8-second deadline.
+   - Redis unpaused in finally; after 21 seconds item/list reads returned current data,
+     first MISS then HIT. Test-created outage book deleted (204).
+   - Two concurrent POST loans for one book returned exactly 201,409, total 69 ms.
+   - Restart db/redis/factions/books/loans/gateway: resource fields preserved.
+   - Return old loan: 200. PUT {}: 400; GET confirmed returned remained true.
+   - New loan after return: 201. Reactivate old loan: 409; old stayed returned,
+     new stayed active. Both loans and test book/faction deleted (204), then 404.
+6. docker compose ps after final smoke: all six containers healthy;
+   gateway 127.0.0.1:18080, APIs 127.0.0.1:5081/5082/5083; db/Redis not host-published.
+7. docker compose logs --since=5m factions (filtered): observed
+   'Redis unavailable; bypassing cache for 20 seconds' and RedisTimeoutException
+   (~1736 ms elapsed, configured timeout 1000 ms).
+8. git diff --check: passed, no output.
+
+Intermediate failure, not hidden:
+An earlier strengthened outage smoke failed with GET 500. Runtime logs showed
+RedisTimeoutException was not caught by catch(RedisException). Added an explicit
+RedisException OR RedisTimeoutException filter, rebuilt, reran the entire smoke
+successfully (results above). Redis and test records were restored/cleaned in finally.
+
+Limitations:
+- Default host port 8080 could not be runtime-validated because occupied by llama-server;
+  successful complete validation used the configurable loopback port 18080.
+- Smoke is bounded concurrent integration coverage, not a sustained load/stress proof.
+- RequestAborted gate-wait cancellation is implemented but not separately fault-injected.
+- Serialization and deferred invalidation tracking are process-local, for one Factions
+  instance. Crash/restart during outage can lose deferred keys; stale Redis data may
+  then survive up to TTL 60 seconds. Multiple replicas/external SQL writers need coordination.
+- Redis test uses pause/unpause and real response timeout, not every network failure mode.
+- Existing volume used; no fresh-volume initialization/migration test or volume deletion.
+- Documentation diagrams and historical evidence files were not edited.
